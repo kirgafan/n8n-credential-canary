@@ -1,0 +1,28 @@
+{
+  "name": "n8n-credential-canary",
+  "version": "0.1.0",
+  "description": "Generate an n8n workflow that monitors OAuth credentials before a business workflow fails.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kirgafan/n8n-credential-canary.git"
+  },
+  "homepage": "https://github.com/kirgafan/n8n-credential-canary#readme",
+  "bugs": { "url": "https://github.com/kirgafan/n8n-credential-canary/issues" },
+  "keywords": ["n8n", "oauth2", "credential-monitoring", "workflow", "cli"],
+  "type": "module",
+  "bin": {
+    "n8n-credential-canary": "./bin/n8n-credential-canary.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [".env.example", "bin", "config", "docs", "examples", "fixtures/workflows", "src", "templates"],
+  "scripts": {
+    "lint": "oxlint --deny-warnings bin scripts src test",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "oxlint": "1.96.0"
+  }
+}

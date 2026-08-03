@@ -1,0 +1,3 @@
+# n8n embeds the JavaScript classifier and alert functions verbatim in workflow JSON.
+*.js text eol=lf
+*.json text eol=lf
