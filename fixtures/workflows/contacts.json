@@ -1,0 +1,8 @@
+{
+  "name": "Example contacts workflow",
+  "nodes": [
+    { "name": "Read contacts", "type": "n8n-nodes-base.hubspot", "credentials": { "hubspotOAuth2Api": { "id": "fake-hubspot", "name": "HubSpot contacts" } } },
+    { "name": "Send reply", "type": "n8n-nodes-base.gmail", "credentials": { "gmailOAuth2": { "id": "fake-gmail", "name": "Gmail inbox" } } },
+    { "name": "Look up row", "type": "n8n-nodes-base.googleSheets", "credentials": { "googleSheetsOAuth2Api": { "id": "fake-sheets", "name": "Sheets reporting" } } }
+  ]
+}

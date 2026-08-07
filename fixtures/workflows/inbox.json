@@ -1,0 +1,8 @@
+{
+  "name": "Example inbox workflow",
+  "nodes": [
+    { "name": "Read inbox", "type": "n8n-nodes-base.gmail", "credentials": { "gmailOAuth2": { "id": "fake-gmail", "name": "Gmail inbox" } } },
+    { "name": "Send message", "type": "n8n-nodes-base.slack", "credentials": { "slackOAuth2Api": { "id": "fake-slack", "name": "Slack workspace" } } },
+    { "name": "Read Outlook", "type": "n8n-nodes-base.microsoftOutlook", "credentials": { "microsoftOutlookOAuth2Api": { "id": "fake-outlook", "name": "Outlook inbox" } } }
+  ]
+}
