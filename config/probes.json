@@ -1,0 +1,27 @@
+{
+  "gmailOAuth2": {
+    "method": "GET",
+    "url": "https://gmail.googleapis.com/gmail/v1/users/me/profile?fields=historyId",
+    "bodyRule": { "field": "historyId", "type": "string" }
+  },
+  "microsoftOutlookOAuth2Api": {
+    "method": "GET",
+    "url": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=id",
+    "bodyRule": { "field": "id", "type": "string" }
+  },
+  "hubspotOAuth2Api": {
+    "method": "GET",
+    "url": "https://api.hubapi.com/crm/v3/objects/contacts?limit=1&properties=hs_object_id",
+    "bodyRule": { "field": "results", "type": "array" }
+  },
+  "slackOAuth2Api": {
+    "method": "POST",
+    "url": "https://slack.com/api/auth.test",
+    "bodyRule": {
+      "field": "ok",
+      "equals": true,
+      "errorField": "error",
+      "authErrors": ["account_inactive", "invalid_auth", "not_authed", "token_expired", "token_revoked"]
+    }
+  }
+}
