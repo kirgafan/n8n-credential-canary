@@ -1,0 +1,32 @@
+{
+  "monitored": [
+    {
+      "id": "fake-gmail",
+      "name": "Gmail inbox",
+      "type": "gmailOAuth2"
+    },
+    {
+      "id": "fake-hubspot",
+      "name": "HubSpot contacts",
+      "type": "hubspotOAuth2Api"
+    },
+    {
+      "id": "fake-outlook",
+      "name": "Outlook inbox",
+      "type": "microsoftOutlookOAuth2Api"
+    },
+    {
+      "id": "fake-slack",
+      "name": "Slack workspace",
+      "type": "slackOAuth2Api"
+    }
+  ],
+  "notMonitored": [
+    {
+      "id": "fake-sheets",
+      "name": "Sheets reporting",
+      "type": "googleSheetsOAuth2Api",
+      "reason": "No configured probe"
+    }
+  ]
+}

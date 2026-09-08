@@ -1,0 +1,1804 @@
+{
+  "name": "OAuth credential canary",
+  "active": false,
+  "nodes": [
+    {
+      "id": "canary-schedule",
+      "name": "Check credentials",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -460,
+        0
+      ],
+      "notes": "n8n-credential-canary:generated:v1",
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Open state table",
+      "id": "canary-state-table",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -230,
+        0
+      ],
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "Credential canary state",
+        "columns": {
+          "column": [
+            {
+              "name": "credentialId",
+              "type": "string"
+            },
+            {
+              "name": "name",
+              "type": "string"
+            },
+            {
+              "name": "type",
+              "type": "string"
+            },
+            {
+              "name": "status",
+              "type": "string"
+            },
+            {
+              "name": "httpStatus",
+              "type": "number"
+            },
+            {
+              "name": "message",
+              "type": "string"
+            },
+            {
+              "name": "checkedAt",
+              "type": "string"
+            },
+            {
+              "name": "telegramHealth",
+              "type": "string"
+            },
+            {
+              "name": "emailHealth",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      }
+    },
+    {
+      "id": "canary-probe-1",
+      "name": "Probe 1",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        240,
+        0
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "fake-gmail",
+          "name": ""
+        }
+      },
+      "notes": "gmailOAuth2 · Gmail inbox",
+      "onError": "continueErrorOutput",
+      "retryOnFail": false,
+      "parameters": {
+        "url": "https://gmail.googleapis.com/gmail/v1/users/me/profile?fields=historyId",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "gmailOAuth2",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "canary-result-1",
+      "name": "Normalize 1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        470,
+        0
+      ],
+      "parameters": {
+        "jsCode": "function classifyProbe(credential, probe, response, checkedAt = new Date().toISOString()) {\n  const error = response?.error;\n  const rawStatus = response?.statusCode ?? error?.httpCode ?? error?.statusCode ??\n    error?.status ?? error?.response?.status;\n  const scalarStatus = typeof rawStatus === 'number' || typeof rawStatus === 'string';\n  const httpStatus = scalarStatus && /^[1-5]\\d\\d$/.test(rawStatus) ? Number(rawStatus) : null;\n  const result = (status, message) => ({\n    credentialId: credential.id, name: credential.name, type: credential.type,\n    status, httpStatus, message, checkedAt,\n  });\n  // The editor's text format returns `data`; earlier full JSON exports return `body`.\n  let body = response?.data ?? response?.body;\n  if (typeof body === 'string') {\n    try { body = JSON.parse(body); } catch { body = null; }\n  }\n\n  // The OAuth exchange can fail before the provider endpoint receives a request.\n  const oauthError = error?.body?.error ?? error?.cause?.body?.error ??\n    error?.response?.data?.error ?? body?.error;\n  const errorText = typeof error === 'string' ? error : error?.message;\n  const reconnectMessages = [\n    'OAuth credentials not connected',\n    'Unable to sign without access token',\n    'OAuth access token expired and no refresh token is available. Please reconnect the credentials.',\n  ];\n  if (typeof errorText === 'string' && (reconnectMessages.includes(errorText) ||\n      /^The credential .+ needs to be reconnected\\.$/s.test(errorText))) {\n    return result('auth_error', 'Reconnect the credential in n8n.');\n  }\n  const grantRejected = ['invalid_grant', 'invalid_client', 'invalid_token'].includes(oauthError) ||\n    (typeof errorText === 'string' && (\n      /\\b(?:invalid_grant|invalid_client|invalid_token)\\b/i.test(errorText) ||\n      /^The provided authorization grant.*refresh token/i.test(errorText)\n    ));\n  if (httpStatus === 401 || grantRejected) {\n    return result('auth_error', 'Provider rejected the credentials.');\n  }\n  if (httpStatus === 403) return result('error', 'Access denied. Check permissions, policy, and quota.');\n  if (httpStatus === 429) return result('error', 'Provider rate limit reached.');\n  if (httpStatus !== null && (httpStatus < 200 || httpStatus >= 300)) {\n    return result('error', 'Provider returned an unsuccessful HTTP status.');\n  }\n  if (error != null || httpStatus === null) return result('error', 'No usable probe response.');\n\n  if (!body || typeof body !== 'object') return result('error', 'Expected a JSON response.');\n\n  const rule = probe.bodyRule;\n  if (!rule) return result('ok', 'Probe succeeded.');\n  const value = body[rule.field];\n  let matches = value === rule.equals;\n  if (rule.type === 'array') matches = Array.isArray(value);\n  if (rule.type === 'string') matches = typeof value === 'string' && value.trim().length > 0;\n  if (Object.hasOwn(body, rule.field) && matches) return result('ok', 'Probe succeeded.');\n  if (rule.authErrors?.includes(body[rule.errorField])) return result('auth_error', 'Provider rejected the credentials.');\n  return result('error', 'Provider response failed the configured check.');\n}\nreturn [{ json: classifyProbe({\"id\":\"fake-gmail\",\"name\":\"Gmail inbox\",\"type\":\"gmailOAuth2\"}, {\"bodyRule\":{\"field\":\"historyId\",\"type\":\"string\"}}, $input.first().json) }];"
+      }
+    },
+    {
+      "name": "Read prior state 1",
+      "id": "state-1-read",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        700,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 1\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 1\").first().json.type }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Compare health 1",
+      "id": "state-1-prepare",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        0
+      ],
+      "parameters": {
+        "jsCode": "function prepareState(observation, previous, channels) {\n  // An earlier probe can reach the table after a newer execution has already saved its result.\n  if (Date.parse(previous.checkedAt) > Date.parse(observation.checkedAt)) return null;\n  const healthOf = status => {\n    if (status === 'ok') return 'ok';\n    if (status === 'auth_error' || status === 'error') return 'failing';\n    return null;\n  };\n  const baseline = healthOf(previous.status) ?? healthOf(observation.status);\n  function lastDelivered(channel) {\n    if (!channels.includes(channel)) return null;\n    const health = previous[channel + 'Health'];\n    return health === 'ok' || health === 'failing' ? health : baseline;\n  }\n  return {\n    credentialId: observation.credentialId, name: observation.name, type: observation.type,\n    status: observation.status, httpStatus: observation.httpStatus,\n    message: observation.message, checkedAt: observation.checkedAt,\n    telegramHealth: lastDelivered('telegram'), emailHealth: lastDelivered('email'),\n  };\n}\nconst row = prepareState($(\"Normalize 1\").first().json, $input.first().json, [\"telegram\"]);\nreturn row ? [{ json: row }] : [];"
+      }
+    },
+    {
+      "name": "Save observation 1",
+      "id": "state-1-save",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1140,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 1\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 1\").first().json.type }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "credentialId": "={{ $json.credentialId }}",
+            "name": "={{ $json.name }}",
+            "type": "={{ $json.type }}",
+            "status": "={{ $json.status }}",
+            "httpStatus": "={{ $json.httpStatus }}",
+            "message": "={{ $json.message }}",
+            "checkedAt": "={{ $json.checkedAt }}",
+            "telegramHealth": "={{ $json.telegramHealth }}",
+            "emailHealth": "={{ $json.emailHealth }}"
+          },
+          "schema": [
+            {
+              "id": "credentialId",
+              "displayName": "credentialId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "type",
+              "displayName": "type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "httpStatus",
+              "displayName": "httpStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "message",
+              "displayName": "message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "checkedAt",
+              "displayName": "checkedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "telegramHealth",
+              "displayName": "telegramHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "emailHealth",
+              "displayName": "emailHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "matchingColumns": []
+        }
+      }
+    },
+    {
+      "name": "Telegram transition 1",
+      "id": "state-1-telegram-edge",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        0
+      ],
+      "parameters": {
+        "jsCode": "function pendingAlert(row, channel, baseUrl) {\n  const health = row.status === 'ok' ? 'ok' : 'failing';\n  if (row[channel + 'Health'] === health) return null;\n  const name = String(row.name).replace(/[\\r\\n\\t]+/g, ' ').slice(0, 180);\n  const link = baseUrl + '/home/credentials/' + encodeURIComponent(row.credentialId);\n  const http = row.httpStatus == null ? '' : ' (HTTP ' + row.httpStatus + ')';\n  const subject = (health === 'ok' ? 'Credential recovered: ' : 'Credential failing: ') + name;\n  let action = 'Check the provider status and the permissions on this credential.';\n  if (row.status === 'auth_error') action = 'Reconnect: open the link and click Reconnect.';\n  if (health === 'ok') action = 'The probe succeeded again. No action needed.';\n  const displayType = row.type.length > 180 ? row.type.slice(0, 179) + '…' : row.type;\n  const lines = [subject, displayType + ' - ' + row.status + http, row.message, link, action];\n  let text = lines.join('\\n');\n  // Telegram's node defaults to Markdown, so explicitly send escaped plain text in HTML mode.\n  if (channel === 'telegram') {\n    const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');\n    const html = lines.map(escape);\n    // Bot API's limit is 4096 displayed characters, after parsing HTML entities.\n    if (text.length > 4096) {\n      html[3] = '<a href=\"' + escape(link).replaceAll('\"', '&quot;') + '\">Open credential</a>';\n    }\n    text = html.join('\\n');\n  }\n  return { subject, text, health };\n}\nconst alert = pendingAlert($(\"Compare health 1\").first().json, \"telegram\", \"https://n8n.example.test\");\nreturn alert ? [{ json: alert }] : [];"
+      }
+    },
+    {
+      "name": "Send Telegram 1",
+      "id": "state-1-telegram-send",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1580,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "-1000000000000",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false,
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "fake-telegram",
+          "name": ""
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": false
+    },
+    {
+      "name": "Record Telegram delivery 1",
+      "id": "state-1-telegram-ack",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1800,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 1\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 1\").first().json.type }}"
+            },
+            {
+              "keyName": "checkedAt",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Compare health 1\").first().json.checkedAt }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "telegramHealth": "={{ $(\"Telegram transition 1\").first().json.health }}"
+          },
+          "schema": [
+            {
+              "id": "telegramHealth",
+              "displayName": "telegramHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "matchingColumns": []
+        }
+      }
+    },
+    {
+      "id": "canary-probe-2",
+      "name": "Probe 2",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        240,
+        380
+      ],
+      "credentials": {
+        "hubspotOAuth2Api": {
+          "id": "fake-hubspot",
+          "name": ""
+        }
+      },
+      "notes": "hubspotOAuth2Api · HubSpot contacts",
+      "onError": "continueErrorOutput",
+      "retryOnFail": false,
+      "parameters": {
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts?limit=1&properties=hs_object_id",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotOAuth2Api",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "canary-result-2",
+      "name": "Normalize 2",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        470,
+        380
+      ],
+      "parameters": {
+        "jsCode": "function classifyProbe(credential, probe, response, checkedAt = new Date().toISOString()) {\n  const error = response?.error;\n  const rawStatus = response?.statusCode ?? error?.httpCode ?? error?.statusCode ??\n    error?.status ?? error?.response?.status;\n  const scalarStatus = typeof rawStatus === 'number' || typeof rawStatus === 'string';\n  const httpStatus = scalarStatus && /^[1-5]\\d\\d$/.test(rawStatus) ? Number(rawStatus) : null;\n  const result = (status, message) => ({\n    credentialId: credential.id, name: credential.name, type: credential.type,\n    status, httpStatus, message, checkedAt,\n  });\n  // The editor's text format returns `data`; earlier full JSON exports return `body`.\n  let body = response?.data ?? response?.body;\n  if (typeof body === 'string') {\n    try { body = JSON.parse(body); } catch { body = null; }\n  }\n\n  // The OAuth exchange can fail before the provider endpoint receives a request.\n  const oauthError = error?.body?.error ?? error?.cause?.body?.error ??\n    error?.response?.data?.error ?? body?.error;\n  const errorText = typeof error === 'string' ? error : error?.message;\n  const reconnectMessages = [\n    'OAuth credentials not connected',\n    'Unable to sign without access token',\n    'OAuth access token expired and no refresh token is available. Please reconnect the credentials.',\n  ];\n  if (typeof errorText === 'string' && (reconnectMessages.includes(errorText) ||\n      /^The credential .+ needs to be reconnected\\.$/s.test(errorText))) {\n    return result('auth_error', 'Reconnect the credential in n8n.');\n  }\n  const grantRejected = ['invalid_grant', 'invalid_client', 'invalid_token'].includes(oauthError) ||\n    (typeof errorText === 'string' && (\n      /\\b(?:invalid_grant|invalid_client|invalid_token)\\b/i.test(errorText) ||\n      /^The provided authorization grant.*refresh token/i.test(errorText)\n    ));\n  if (httpStatus === 401 || grantRejected) {\n    return result('auth_error', 'Provider rejected the credentials.');\n  }\n  if (httpStatus === 403) return result('error', 'Access denied. Check permissions, policy, and quota.');\n  if (httpStatus === 429) return result('error', 'Provider rate limit reached.');\n  if (httpStatus !== null && (httpStatus < 200 || httpStatus >= 300)) {\n    return result('error', 'Provider returned an unsuccessful HTTP status.');\n  }\n  if (error != null || httpStatus === null) return result('error', 'No usable probe response.');\n\n  if (!body || typeof body !== 'object') return result('error', 'Expected a JSON response.');\n\n  const rule = probe.bodyRule;\n  if (!rule) return result('ok', 'Probe succeeded.');\n  const value = body[rule.field];\n  let matches = value === rule.equals;\n  if (rule.type === 'array') matches = Array.isArray(value);\n  if (rule.type === 'string') matches = typeof value === 'string' && value.trim().length > 0;\n  if (Object.hasOwn(body, rule.field) && matches) return result('ok', 'Probe succeeded.');\n  if (rule.authErrors?.includes(body[rule.errorField])) return result('auth_error', 'Provider rejected the credentials.');\n  return result('error', 'Provider response failed the configured check.');\n}\nreturn [{ json: classifyProbe({\"id\":\"fake-hubspot\",\"name\":\"HubSpot contacts\",\"type\":\"hubspotOAuth2Api\"}, {\"bodyRule\":{\"field\":\"results\",\"type\":\"array\"}}, $input.first().json) }];"
+      }
+    },
+    {
+      "name": "Read prior state 2",
+      "id": "state-2-read",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        700,
+        380
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 2\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 2\").first().json.type }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Compare health 2",
+      "id": "state-2-prepare",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        380
+      ],
+      "parameters": {
+        "jsCode": "function prepareState(observation, previous, channels) {\n  // An earlier probe can reach the table after a newer execution has already saved its result.\n  if (Date.parse(previous.checkedAt) > Date.parse(observation.checkedAt)) return null;\n  const healthOf = status => {\n    if (status === 'ok') return 'ok';\n    if (status === 'auth_error' || status === 'error') return 'failing';\n    return null;\n  };\n  const baseline = healthOf(previous.status) ?? healthOf(observation.status);\n  function lastDelivered(channel) {\n    if (!channels.includes(channel)) return null;\n    const health = previous[channel + 'Health'];\n    return health === 'ok' || health === 'failing' ? health : baseline;\n  }\n  return {\n    credentialId: observation.credentialId, name: observation.name, type: observation.type,\n    status: observation.status, httpStatus: observation.httpStatus,\n    message: observation.message, checkedAt: observation.checkedAt,\n    telegramHealth: lastDelivered('telegram'), emailHealth: lastDelivered('email'),\n  };\n}\nconst row = prepareState($(\"Normalize 2\").first().json, $input.first().json, [\"telegram\"]);\nreturn row ? [{ json: row }] : [];"
+      }
+    },
+    {
+      "name": "Save observation 2",
+      "id": "state-2-save",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1140,
+        380
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 2\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 2\").first().json.type }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "credentialId": "={{ $json.credentialId }}",
+            "name": "={{ $json.name }}",
+            "type": "={{ $json.type }}",
+            "status": "={{ $json.status }}",
+            "httpStatus": "={{ $json.httpStatus }}",
+            "message": "={{ $json.message }}",
+            "checkedAt": "={{ $json.checkedAt }}",
+            "telegramHealth": "={{ $json.telegramHealth }}",
+            "emailHealth": "={{ $json.emailHealth }}"
+          },
+          "schema": [
+            {
+              "id": "credentialId",
+              "displayName": "credentialId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "type",
+              "displayName": "type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "httpStatus",
+              "displayName": "httpStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "message",
+              "displayName": "message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "checkedAt",
+              "displayName": "checkedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "telegramHealth",
+              "displayName": "telegramHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "emailHealth",
+              "displayName": "emailHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "matchingColumns": []
+        }
+      }
+    },
+    {
+      "name": "Telegram transition 2",
+      "id": "state-2-telegram-edge",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        380
+      ],
+      "parameters": {
+        "jsCode": "function pendingAlert(row, channel, baseUrl) {\n  const health = row.status === 'ok' ? 'ok' : 'failing';\n  if (row[channel + 'Health'] === health) return null;\n  const name = String(row.name).replace(/[\\r\\n\\t]+/g, ' ').slice(0, 180);\n  const link = baseUrl + '/home/credentials/' + encodeURIComponent(row.credentialId);\n  const http = row.httpStatus == null ? '' : ' (HTTP ' + row.httpStatus + ')';\n  const subject = (health === 'ok' ? 'Credential recovered: ' : 'Credential failing: ') + name;\n  let action = 'Check the provider status and the permissions on this credential.';\n  if (row.status === 'auth_error') action = 'Reconnect: open the link and click Reconnect.';\n  if (health === 'ok') action = 'The probe succeeded again. No action needed.';\n  const displayType = row.type.length > 180 ? row.type.slice(0, 179) + '…' : row.type;\n  const lines = [subject, displayType + ' - ' + row.status + http, row.message, link, action];\n  let text = lines.join('\\n');\n  // Telegram's node defaults to Markdown, so explicitly send escaped plain text in HTML mode.\n  if (channel === 'telegram') {\n    const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');\n    const html = lines.map(escape);\n    // Bot API's limit is 4096 displayed characters, after parsing HTML entities.\n    if (text.length > 4096) {\n      html[3] = '<a href=\"' + escape(link).replaceAll('\"', '&quot;') + '\">Open credential</a>';\n    }\n    text = html.join('\\n');\n  }\n  return { subject, text, health };\n}\nconst alert = pendingAlert($(\"Compare health 2\").first().json, \"telegram\", \"https://n8n.example.test\");\nreturn alert ? [{ json: alert }] : [];"
+      }
+    },
+    {
+      "name": "Send Telegram 2",
+      "id": "state-2-telegram-send",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1580,
+        380
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "-1000000000000",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false,
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "fake-telegram",
+          "name": ""
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": false
+    },
+    {
+      "name": "Record Telegram delivery 2",
+      "id": "state-2-telegram-ack",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1800,
+        380
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 2\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 2\").first().json.type }}"
+            },
+            {
+              "keyName": "checkedAt",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Compare health 2\").first().json.checkedAt }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "telegramHealth": "={{ $(\"Telegram transition 2\").first().json.health }}"
+          },
+          "schema": [
+            {
+              "id": "telegramHealth",
+              "displayName": "telegramHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "matchingColumns": []
+        }
+      }
+    },
+    {
+      "id": "canary-probe-3",
+      "name": "Probe 3",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        240,
+        760
+      ],
+      "credentials": {
+        "microsoftOutlookOAuth2Api": {
+          "id": "fake-outlook",
+          "name": ""
+        }
+      },
+      "notes": "microsoftOutlookOAuth2Api · Outlook inbox",
+      "onError": "continueErrorOutput",
+      "retryOnFail": false,
+      "parameters": {
+        "url": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$select=id",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftOutlookOAuth2Api",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "canary-result-3",
+      "name": "Normalize 3",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        470,
+        760
+      ],
+      "parameters": {
+        "jsCode": "function classifyProbe(credential, probe, response, checkedAt = new Date().toISOString()) {\n  const error = response?.error;\n  const rawStatus = response?.statusCode ?? error?.httpCode ?? error?.statusCode ??\n    error?.status ?? error?.response?.status;\n  const scalarStatus = typeof rawStatus === 'number' || typeof rawStatus === 'string';\n  const httpStatus = scalarStatus && /^[1-5]\\d\\d$/.test(rawStatus) ? Number(rawStatus) : null;\n  const result = (status, message) => ({\n    credentialId: credential.id, name: credential.name, type: credential.type,\n    status, httpStatus, message, checkedAt,\n  });\n  // The editor's text format returns `data`; earlier full JSON exports return `body`.\n  let body = response?.data ?? response?.body;\n  if (typeof body === 'string') {\n    try { body = JSON.parse(body); } catch { body = null; }\n  }\n\n  // The OAuth exchange can fail before the provider endpoint receives a request.\n  const oauthError = error?.body?.error ?? error?.cause?.body?.error ??\n    error?.response?.data?.error ?? body?.error;\n  const errorText = typeof error === 'string' ? error : error?.message;\n  const reconnectMessages = [\n    'OAuth credentials not connected',\n    'Unable to sign without access token',\n    'OAuth access token expired and no refresh token is available. Please reconnect the credentials.',\n  ];\n  if (typeof errorText === 'string' && (reconnectMessages.includes(errorText) ||\n      /^The credential .+ needs to be reconnected\\.$/s.test(errorText))) {\n    return result('auth_error', 'Reconnect the credential in n8n.');\n  }\n  const grantRejected = ['invalid_grant', 'invalid_client', 'invalid_token'].includes(oauthError) ||\n    (typeof errorText === 'string' && (\n      /\\b(?:invalid_grant|invalid_client|invalid_token)\\b/i.test(errorText) ||\n      /^The provided authorization grant.*refresh token/i.test(errorText)\n    ));\n  if (httpStatus === 401 || grantRejected) {\n    return result('auth_error', 'Provider rejected the credentials.');\n  }\n  if (httpStatus === 403) return result('error', 'Access denied. Check permissions, policy, and quota.');\n  if (httpStatus === 429) return result('error', 'Provider rate limit reached.');\n  if (httpStatus !== null && (httpStatus < 200 || httpStatus >= 300)) {\n    return result('error', 'Provider returned an unsuccessful HTTP status.');\n  }\n  if (error != null || httpStatus === null) return result('error', 'No usable probe response.');\n\n  if (!body || typeof body !== 'object') return result('error', 'Expected a JSON response.');\n\n  const rule = probe.bodyRule;\n  if (!rule) return result('ok', 'Probe succeeded.');\n  const value = body[rule.field];\n  let matches = value === rule.equals;\n  if (rule.type === 'array') matches = Array.isArray(value);\n  if (rule.type === 'string') matches = typeof value === 'string' && value.trim().length > 0;\n  if (Object.hasOwn(body, rule.field) && matches) return result('ok', 'Probe succeeded.');\n  if (rule.authErrors?.includes(body[rule.errorField])) return result('auth_error', 'Provider rejected the credentials.');\n  return result('error', 'Provider response failed the configured check.');\n}\nreturn [{ json: classifyProbe({\"id\":\"fake-outlook\",\"name\":\"Outlook inbox\",\"type\":\"microsoftOutlookOAuth2Api\"}, {\"bodyRule\":{\"field\":\"id\",\"type\":\"string\"}}, $input.first().json) }];"
+      }
+    },
+    {
+      "name": "Read prior state 3",
+      "id": "state-3-read",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        700,
+        760
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 3\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 3\").first().json.type }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Compare health 3",
+      "id": "state-3-prepare",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        760
+      ],
+      "parameters": {
+        "jsCode": "function prepareState(observation, previous, channels) {\n  // An earlier probe can reach the table after a newer execution has already saved its result.\n  if (Date.parse(previous.checkedAt) > Date.parse(observation.checkedAt)) return null;\n  const healthOf = status => {\n    if (status === 'ok') return 'ok';\n    if (status === 'auth_error' || status === 'error') return 'failing';\n    return null;\n  };\n  const baseline = healthOf(previous.status) ?? healthOf(observation.status);\n  function lastDelivered(channel) {\n    if (!channels.includes(channel)) return null;\n    const health = previous[channel + 'Health'];\n    return health === 'ok' || health === 'failing' ? health : baseline;\n  }\n  return {\n    credentialId: observation.credentialId, name: observation.name, type: observation.type,\n    status: observation.status, httpStatus: observation.httpStatus,\n    message: observation.message, checkedAt: observation.checkedAt,\n    telegramHealth: lastDelivered('telegram'), emailHealth: lastDelivered('email'),\n  };\n}\nconst row = prepareState($(\"Normalize 3\").first().json, $input.first().json, [\"telegram\"]);\nreturn row ? [{ json: row }] : [];"
+      }
+    },
+    {
+      "name": "Save observation 3",
+      "id": "state-3-save",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1140,
+        760
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 3\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 3\").first().json.type }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "credentialId": "={{ $json.credentialId }}",
+            "name": "={{ $json.name }}",
+            "type": "={{ $json.type }}",
+            "status": "={{ $json.status }}",
+            "httpStatus": "={{ $json.httpStatus }}",
+            "message": "={{ $json.message }}",
+            "checkedAt": "={{ $json.checkedAt }}",
+            "telegramHealth": "={{ $json.telegramHealth }}",
+            "emailHealth": "={{ $json.emailHealth }}"
+          },
+          "schema": [
+            {
+              "id": "credentialId",
+              "displayName": "credentialId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "type",
+              "displayName": "type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "httpStatus",
+              "displayName": "httpStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "message",
+              "displayName": "message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "checkedAt",
+              "displayName": "checkedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "telegramHealth",
+              "displayName": "telegramHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "emailHealth",
+              "displayName": "emailHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "matchingColumns": []
+        }
+      }
+    },
+    {
+      "name": "Telegram transition 3",
+      "id": "state-3-telegram-edge",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        760
+      ],
+      "parameters": {
+        "jsCode": "function pendingAlert(row, channel, baseUrl) {\n  const health = row.status === 'ok' ? 'ok' : 'failing';\n  if (row[channel + 'Health'] === health) return null;\n  const name = String(row.name).replace(/[\\r\\n\\t]+/g, ' ').slice(0, 180);\n  const link = baseUrl + '/home/credentials/' + encodeURIComponent(row.credentialId);\n  const http = row.httpStatus == null ? '' : ' (HTTP ' + row.httpStatus + ')';\n  const subject = (health === 'ok' ? 'Credential recovered: ' : 'Credential failing: ') + name;\n  let action = 'Check the provider status and the permissions on this credential.';\n  if (row.status === 'auth_error') action = 'Reconnect: open the link and click Reconnect.';\n  if (health === 'ok') action = 'The probe succeeded again. No action needed.';\n  const displayType = row.type.length > 180 ? row.type.slice(0, 179) + '…' : row.type;\n  const lines = [subject, displayType + ' - ' + row.status + http, row.message, link, action];\n  let text = lines.join('\\n');\n  // Telegram's node defaults to Markdown, so explicitly send escaped plain text in HTML mode.\n  if (channel === 'telegram') {\n    const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');\n    const html = lines.map(escape);\n    // Bot API's limit is 4096 displayed characters, after parsing HTML entities.\n    if (text.length > 4096) {\n      html[3] = '<a href=\"' + escape(link).replaceAll('\"', '&quot;') + '\">Open credential</a>';\n    }\n    text = html.join('\\n');\n  }\n  return { subject, text, health };\n}\nconst alert = pendingAlert($(\"Compare health 3\").first().json, \"telegram\", \"https://n8n.example.test\");\nreturn alert ? [{ json: alert }] : [];"
+      }
+    },
+    {
+      "name": "Send Telegram 3",
+      "id": "state-3-telegram-send",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1580,
+        760
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "-1000000000000",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false,
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "fake-telegram",
+          "name": ""
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": false
+    },
+    {
+      "name": "Record Telegram delivery 3",
+      "id": "state-3-telegram-ack",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1800,
+        760
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 3\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 3\").first().json.type }}"
+            },
+            {
+              "keyName": "checkedAt",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Compare health 3\").first().json.checkedAt }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "telegramHealth": "={{ $(\"Telegram transition 3\").first().json.health }}"
+          },
+          "schema": [
+            {
+              "id": "telegramHealth",
+              "displayName": "telegramHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "matchingColumns": []
+        }
+      }
+    },
+    {
+      "id": "canary-probe-4",
+      "name": "Probe 4",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        240,
+        1140
+      ],
+      "credentials": {
+        "slackOAuth2Api": {
+          "id": "fake-slack",
+          "name": ""
+        }
+      },
+      "notes": "slackOAuth2Api · Slack workspace",
+      "onError": "continueErrorOutput",
+      "retryOnFail": false,
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/auth.test",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackOAuth2Api",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "canary-result-4",
+      "name": "Normalize 4",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        470,
+        1140
+      ],
+      "parameters": {
+        "jsCode": "function classifyProbe(credential, probe, response, checkedAt = new Date().toISOString()) {\n  const error = response?.error;\n  const rawStatus = response?.statusCode ?? error?.httpCode ?? error?.statusCode ??\n    error?.status ?? error?.response?.status;\n  const scalarStatus = typeof rawStatus === 'number' || typeof rawStatus === 'string';\n  const httpStatus = scalarStatus && /^[1-5]\\d\\d$/.test(rawStatus) ? Number(rawStatus) : null;\n  const result = (status, message) => ({\n    credentialId: credential.id, name: credential.name, type: credential.type,\n    status, httpStatus, message, checkedAt,\n  });\n  // The editor's text format returns `data`; earlier full JSON exports return `body`.\n  let body = response?.data ?? response?.body;\n  if (typeof body === 'string') {\n    try { body = JSON.parse(body); } catch { body = null; }\n  }\n\n  // The OAuth exchange can fail before the provider endpoint receives a request.\n  const oauthError = error?.body?.error ?? error?.cause?.body?.error ??\n    error?.response?.data?.error ?? body?.error;\n  const errorText = typeof error === 'string' ? error : error?.message;\n  const reconnectMessages = [\n    'OAuth credentials not connected',\n    'Unable to sign without access token',\n    'OAuth access token expired and no refresh token is available. Please reconnect the credentials.',\n  ];\n  if (typeof errorText === 'string' && (reconnectMessages.includes(errorText) ||\n      /^The credential .+ needs to be reconnected\\.$/s.test(errorText))) {\n    return result('auth_error', 'Reconnect the credential in n8n.');\n  }\n  const grantRejected = ['invalid_grant', 'invalid_client', 'invalid_token'].includes(oauthError) ||\n    (typeof errorText === 'string' && (\n      /\\b(?:invalid_grant|invalid_client|invalid_token)\\b/i.test(errorText) ||\n      /^The provided authorization grant.*refresh token/i.test(errorText)\n    ));\n  if (httpStatus === 401 || grantRejected) {\n    return result('auth_error', 'Provider rejected the credentials.');\n  }\n  if (httpStatus === 403) return result('error', 'Access denied. Check permissions, policy, and quota.');\n  if (httpStatus === 429) return result('error', 'Provider rate limit reached.');\n  if (httpStatus !== null && (httpStatus < 200 || httpStatus >= 300)) {\n    return result('error', 'Provider returned an unsuccessful HTTP status.');\n  }\n  if (error != null || httpStatus === null) return result('error', 'No usable probe response.');\n\n  if (!body || typeof body !== 'object') return result('error', 'Expected a JSON response.');\n\n  const rule = probe.bodyRule;\n  if (!rule) return result('ok', 'Probe succeeded.');\n  const value = body[rule.field];\n  let matches = value === rule.equals;\n  if (rule.type === 'array') matches = Array.isArray(value);\n  if (rule.type === 'string') matches = typeof value === 'string' && value.trim().length > 0;\n  if (Object.hasOwn(body, rule.field) && matches) return result('ok', 'Probe succeeded.');\n  if (rule.authErrors?.includes(body[rule.errorField])) return result('auth_error', 'Provider rejected the credentials.');\n  return result('error', 'Provider response failed the configured check.');\n}\nreturn [{ json: classifyProbe({\"id\":\"fake-slack\",\"name\":\"Slack workspace\",\"type\":\"slackOAuth2Api\"}, {\"bodyRule\":{\"field\":\"ok\",\"equals\":true,\"errorField\":\"error\",\"authErrors\":[\"account_inactive\",\"invalid_auth\",\"not_authed\",\"token_expired\",\"token_revoked\"]}}, $input.first().json) }];"
+      }
+    },
+    {
+      "name": "Read prior state 4",
+      "id": "state-4-read",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        700,
+        1140
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 4\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 4\").first().json.type }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Compare health 4",
+      "id": "state-4-prepare",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        1140
+      ],
+      "parameters": {
+        "jsCode": "function prepareState(observation, previous, channels) {\n  // An earlier probe can reach the table after a newer execution has already saved its result.\n  if (Date.parse(previous.checkedAt) > Date.parse(observation.checkedAt)) return null;\n  const healthOf = status => {\n    if (status === 'ok') return 'ok';\n    if (status === 'auth_error' || status === 'error') return 'failing';\n    return null;\n  };\n  const baseline = healthOf(previous.status) ?? healthOf(observation.status);\n  function lastDelivered(channel) {\n    if (!channels.includes(channel)) return null;\n    const health = previous[channel + 'Health'];\n    return health === 'ok' || health === 'failing' ? health : baseline;\n  }\n  return {\n    credentialId: observation.credentialId, name: observation.name, type: observation.type,\n    status: observation.status, httpStatus: observation.httpStatus,\n    message: observation.message, checkedAt: observation.checkedAt,\n    telegramHealth: lastDelivered('telegram'), emailHealth: lastDelivered('email'),\n  };\n}\nconst row = prepareState($(\"Normalize 4\").first().json, $input.first().json, [\"telegram\"]);\nreturn row ? [{ json: row }] : [];"
+      }
+    },
+    {
+      "name": "Save observation 4",
+      "id": "state-4-save",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1140,
+        1140
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 4\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 4\").first().json.type }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "credentialId": "={{ $json.credentialId }}",
+            "name": "={{ $json.name }}",
+            "type": "={{ $json.type }}",
+            "status": "={{ $json.status }}",
+            "httpStatus": "={{ $json.httpStatus }}",
+            "message": "={{ $json.message }}",
+            "checkedAt": "={{ $json.checkedAt }}",
+            "telegramHealth": "={{ $json.telegramHealth }}",
+            "emailHealth": "={{ $json.emailHealth }}"
+          },
+          "schema": [
+            {
+              "id": "credentialId",
+              "displayName": "credentialId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "type",
+              "displayName": "type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "httpStatus",
+              "displayName": "httpStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "message",
+              "displayName": "message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "checkedAt",
+              "displayName": "checkedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "telegramHealth",
+              "displayName": "telegramHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "emailHealth",
+              "displayName": "emailHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "matchingColumns": []
+        }
+      }
+    },
+    {
+      "name": "Telegram transition 4",
+      "id": "state-4-telegram-edge",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        1140
+      ],
+      "parameters": {
+        "jsCode": "function pendingAlert(row, channel, baseUrl) {\n  const health = row.status === 'ok' ? 'ok' : 'failing';\n  if (row[channel + 'Health'] === health) return null;\n  const name = String(row.name).replace(/[\\r\\n\\t]+/g, ' ').slice(0, 180);\n  const link = baseUrl + '/home/credentials/' + encodeURIComponent(row.credentialId);\n  const http = row.httpStatus == null ? '' : ' (HTTP ' + row.httpStatus + ')';\n  const subject = (health === 'ok' ? 'Credential recovered: ' : 'Credential failing: ') + name;\n  let action = 'Check the provider status and the permissions on this credential.';\n  if (row.status === 'auth_error') action = 'Reconnect: open the link and click Reconnect.';\n  if (health === 'ok') action = 'The probe succeeded again. No action needed.';\n  const displayType = row.type.length > 180 ? row.type.slice(0, 179) + '…' : row.type;\n  const lines = [subject, displayType + ' - ' + row.status + http, row.message, link, action];\n  let text = lines.join('\\n');\n  // Telegram's node defaults to Markdown, so explicitly send escaped plain text in HTML mode.\n  if (channel === 'telegram') {\n    const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');\n    const html = lines.map(escape);\n    // Bot API's limit is 4096 displayed characters, after parsing HTML entities.\n    if (text.length > 4096) {\n      html[3] = '<a href=\"' + escape(link).replaceAll('\"', '&quot;') + '\">Open credential</a>';\n    }\n    text = html.join('\\n');\n  }\n  return { subject, text, health };\n}\nconst alert = pendingAlert($(\"Compare health 4\").first().json, \"telegram\", \"https://n8n.example.test\");\nreturn alert ? [{ json: alert }] : [];"
+      }
+    },
+    {
+      "name": "Send Telegram 4",
+      "id": "state-4-telegram-send",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1580,
+        1140
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "-1000000000000",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false,
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "fake-telegram",
+          "name": ""
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": false
+    },
+    {
+      "name": "Record Telegram delivery 4",
+      "id": "state-4-telegram-ack",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1800,
+        1140
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $(\"Open state table\").first().json.id }}"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "credentialId",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 4\").first().json.credentialId }}"
+            },
+            {
+              "keyName": "type",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Normalize 4\").first().json.type }}"
+            },
+            {
+              "keyName": "checkedAt",
+              "condition": "eq",
+              "keyValue": "={{ $(\"Compare health 4\").first().json.checkedAt }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "telegramHealth": "={{ $(\"Telegram transition 4\").first().json.health }}"
+          },
+          "schema": [
+            {
+              "id": "telegramHealth",
+              "displayName": "telegramHealth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "matchingColumns": []
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Check credentials": {
+      "main": [
+        [
+          {
+            "node": "Open state table",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open state table": {
+      "main": [
+        [
+          {
+            "node": "Probe 1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Probe 2",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Probe 3",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Probe 4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Probe 1": {
+      "main": [
+        [
+          {
+            "node": "Normalize 1",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Normalize 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize 1": {
+      "main": [
+        [
+          {
+            "node": "Read prior state 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read prior state 1": {
+      "main": [
+        [
+          {
+            "node": "Compare health 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare health 1": {
+      "main": [
+        [
+          {
+            "node": "Save observation 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save observation 1": {
+      "main": [
+        [
+          {
+            "node": "Telegram transition 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram transition 1": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram 1": {
+      "main": [
+        [
+          {
+            "node": "Record Telegram delivery 1",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Probe 2": {
+      "main": [
+        [
+          {
+            "node": "Normalize 2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Normalize 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize 2": {
+      "main": [
+        [
+          {
+            "node": "Read prior state 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read prior state 2": {
+      "main": [
+        [
+          {
+            "node": "Compare health 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare health 2": {
+      "main": [
+        [
+          {
+            "node": "Save observation 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save observation 2": {
+      "main": [
+        [
+          {
+            "node": "Telegram transition 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram transition 2": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram 2": {
+      "main": [
+        [
+          {
+            "node": "Record Telegram delivery 2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Probe 3": {
+      "main": [
+        [
+          {
+            "node": "Normalize 3",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Normalize 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize 3": {
+      "main": [
+        [
+          {
+            "node": "Read prior state 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read prior state 3": {
+      "main": [
+        [
+          {
+            "node": "Compare health 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare health 3": {
+      "main": [
+        [
+          {
+            "node": "Save observation 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save observation 3": {
+      "main": [
+        [
+          {
+            "node": "Telegram transition 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram transition 3": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram 3": {
+      "main": [
+        [
+          {
+            "node": "Record Telegram delivery 3",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Probe 4": {
+      "main": [
+        [
+          {
+            "node": "Normalize 4",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Normalize 4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize 4": {
+      "main": [
+        [
+          {
+            "node": "Read prior state 4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read prior state 4": {
+      "main": [
+        [
+          {
+            "node": "Compare health 4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare health 4": {
+      "main": [
+        [
+          {
+            "node": "Save observation 4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save observation 4": {
+      "main": [
+        [
+          {
+            "node": "Telegram transition 4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram transition 4": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram 4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram 4": {
+      "main": [
+        [
+          {
+            "node": "Record Telegram delivery 4",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  }
+}
