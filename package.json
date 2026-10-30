@@ -17,7 +17,7 @@
   "engines": {
     "node": ">=20"
   },
-  "files": [".env.example", "bin", "config", "docs", "examples", "fixtures/workflows", "src", "templates"],
+  "files": [".env.example", "CONTRIBUTING.md", "SECURITY.md", "bin", "config", "docs", "examples", "fixtures/workflows", "src", "templates"],
   "scripts": {
     "lint": "oxlint --deny-warnings bin scripts src test",
     "test": "node --test"
